@@ -315,7 +315,9 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
   if (options_.planOnly) weightMemory_->release();
-  loadWeights(findGgufInDirectory(ggufPath));
+  const auto load = [&] { loadWeights(findGgufInDirectory(ggufPath)); };
+  if (!options_.planOnly && !options_.expertMemory && useMmaMoe_) backend_.withResidentLoad(load);
+  else load();
   allocateStateAndScratch();
   if (!options_.planOnly) {
     initAneMixer();
