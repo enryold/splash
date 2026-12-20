@@ -107,6 +107,7 @@ public:
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t defaultChunkRows = 512;
+  static constexpr uint32_t streamedChunkRows = SPLASH_PREFILL_TOKEN_BUDGET;
   static constexpr uint32_t kScoreRows = 64;
 
   static constexpr uint32_t pageCount(uint32_t context) noexcept {

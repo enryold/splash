@@ -12,7 +12,6 @@
 namespace splash::model {
 namespace {
 
-constexpr uint32_t kRows = NemoChonkModel::defaultChunkRows;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
 struct NanoState final : CompositeState {
@@ -240,7 +239,7 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = 1};
+  return {.commandRows = model_.options().maxChunkRows, .lanes = 1};
 }
 
 CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uint32_t, uint32_t) const {
@@ -256,9 +255,9 @@ CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uin
 }
 
 uint32_t ResidentDecoder::prefillCommandBuffers() const noexcept {
-  // ANE offload splits each prefill chunk into >100 short hostBeside command buffers;
-  // GPU-only 512-row chunks run in ~1.1s, well within the display-stall budget.
-  return (model_.aneMixer() || model_.aneFfn()) ? 8u : 2u;
+  // Each streamed layer splits the command at expert pickup. Allow for the longer initial dense block.
+  if (model_.aneMixer() || model_.aneFfn()) return 8u;
+  return model_.options().expertMemory ? 4u : 2u;
 }
 
 uint32_t ResidentDecoder::prefillTailAlignment() const noexcept {

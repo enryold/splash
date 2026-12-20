@@ -4,6 +4,7 @@
 #include "model/ExpertStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/NemoChonk.hpp"
 #include "model/NemoWeights.hpp"
 #include "ops/ResidentOps.hpp"
 
@@ -239,6 +240,13 @@ int main(int argc, char **argv) {
     try {
       require(argc == 3, "usage: nano-moe METALLIB EMPTY_DIRECTORY");
       require(std::filesystem::is_empty(argv[2]), "expected empty scratch directory");
+      constexpr uint64_t store = 12ULL << 30;
+      require(NemoChonkModel::optionsForServing(4096, false, store).maxChunkRows == 2048, "streamed GPU chunk");
+      require(NemoChonkModel::optionsForServing(4096, true, store).maxChunkRows == 512, "ANE chunk");
+      require(NemoChonkModel::optionsForServing(4096, false).maxChunkRows == 512, "resident GPU chunk");
+      const auto streamed = NemoChonkModel::requiredBytes(4096, false, {.storeBytes = store});
+      const auto resident = NemoChonkModel::requiredBytes(4096, false, {.down = store});
+      require(streamed >= resident + 550593024, "streamed scratch must cover measured growth");
       metal::MetalBackend gpu(argv[1]);
       checkTransforms(gpu, argv[2]);
       for (auto down : {Q2K, MXFP4}) exercise<256, 256, E>(gpu, argv[2], down);

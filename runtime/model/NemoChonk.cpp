@@ -245,7 +245,10 @@ uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoWe
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
   // The calibrated base includes two MXFP4 projections of identical size.
   const uint64_t routed = weights.storeBytes ? weights.storeBytes : weights.up + weights.down;
-  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - 2 * weights.up + routed + kvBytes + scoreBytes;
+  // Streamed GPU scratch grows by 350 KiB per extra row on Apple7. Round up for allocation padding.
+  const uint64_t extraRows = optionsForServing(context, aneEnabled, weights.storeBytes).maxChunkRows - defaultChunkRows;
+  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - 2 * weights.up + routed + kvBytes + scoreBytes +
+         extraRows * (384ULL << 10);
 }
 
 uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept {
@@ -262,7 +265,7 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   NemoChonkOptions opts;
   opts.expertMemory = expertMemory;
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
-  opts.maxChunkRows = defaultChunkRows;
+  opts.maxChunkRows = expertMemory && !aneEnabled ? streamedChunkRows : defaultChunkRows;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
   return opts;
