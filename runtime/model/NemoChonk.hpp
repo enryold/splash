@@ -148,6 +148,8 @@ public:
 
   // Reset all recurrent GDP states and page table to position 0.
   void reset();
+  [[nodiscard]] metal::MetalBuffer saveRecurrent(const metal::AllocationAdmission &admit);
+  void restoreRecurrent(const metal::MetalBuffer &saved, uint32_t boundary);
 
   // Paged KV management for Splash's resident server path.
   void copyPage(uint32_t from, uint32_t to);
@@ -224,6 +226,7 @@ private:
 
   void loadWeights(const std::filesystem::path &ggufPath);
   void allocateStateAndScratch();
+  void copyRecurrent(const metal::MetalBuffer &saved, bool restore);
   void initAneMixer();
   void initAneFfn();
   void releaseAne();

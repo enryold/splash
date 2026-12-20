@@ -950,6 +950,36 @@ void NemoChonkModel::reset() {
   position_ = 0;
 }
 
+// The engine already owns the matching DSA pages. A checkpoint needs only GDP's FP32 histories.
+void NemoChonkModel::copyRecurrent(const metal::MetalBuffer &saved, bool restore) {
+  auto *cursor = static_cast<uint8_t *>(saved.contents());
+  const auto copy = [&](const metal::MetalBuffer &part) {
+    if (restore) std::memcpy(part.contents(), cursor, part.sizeBytes());
+    else std::memcpy(cursor, part.contents(), part.sizeBytes());
+    cursor += part.sizeBytes();
+  };
+  for (const GdpState &layer : gdpStates_) {
+    copy(layer.convState);
+    copy(layer.ssmState);
+  }
+}
+
+metal::MetalBuffer NemoChonkModel::saveRecurrent(const metal::AllocationAdmission &admit) {
+  metal::MetalBuffer saved;
+  if (!store_ || !admit || !admit(recurrentBytes_, [&] {
+        saved = backend_.allocateBuffer(recurrentBytes_, metal::BufferStorage::Shared, "nemochonk/cached-gdp");
+      })) return {};
+  copyRecurrent(saved, false);
+  return saved;
+}
+
+void NemoChonkModel::restoreRecurrent(const metal::MetalBuffer &saved, uint32_t boundary) {
+  if (!store_ || !boundary || boundary >= options_.maxSeqLen || !saved || saved.sizeBytes() != recurrentBytes_)
+    throw std::logic_error("invalid Nano recurrent checkpoint");
+  copyRecurrent(saved, true);
+  position_ = boundary;
+}
+
 void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
   if (std::max(from, to) >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
   if (from == to) return;

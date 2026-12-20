@@ -15,6 +15,12 @@ namespace {
 constexpr uint32_t kRows = NemoChonkModel::defaultChunkRows;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
+struct NanoState final : CompositeState {
+  metal::MetalBuffer history;
+  uint32_t boundary = 0;
+  uint64_t bytes() const noexcept override { return history.allocatedBytes(); }
+};
+
 class Step final : public ModelBatchTicket {
 public:
   Step(uint64_t requestId, NemoChonkModel &model, ModelTelemetry &metrics)
@@ -201,9 +207,10 @@ struct ResidentDecoder::Sequence final {
 };
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 bool aneEnabled, uint64_t expertMemory)
+                                 bool aneEnabled, uint64_t expertMemory, metal::AllocationAdmission admit)
     : pages_(NemoChonkModel::pageCount(context)),
-      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, expertMemory)) {}
+      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, expertMemory)),
+      admit_(expertMemory ? std::move(admit) : metal::AllocationAdmission{}) {}
 
 ResidentDecoder::~ResidentDecoder() = default;
 
@@ -285,9 +292,24 @@ void ResidentDecoder::end(uint64_t id) {
   sequences_.erase(id);
 }
 
-std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
+std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
+  if (active_ != id) throw std::logic_error("unknown resident sequence");
+  auto history = model_.saveRecurrent(admit_);
+  if (!history) return {};
+  auto state = std::make_shared<NanoState>();
+  state->history = std::move(history);
+  state->boundary = model_.length();
+  return state;
+}
+
+std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
+                                                            std::shared_ptr<const CompositeState> state,
                                                             bool, std::function<void()>) {
-  throw std::logic_error("a resident recurrent state cannot be restored from KV alone");
+  const auto *saved = dynamic_cast<const NanoState *>(state.get());
+  if (active_ != id || !saved || saved->boundary != boundary)
+    throw std::logic_error("mismatched Nano recurrent checkpoint");
+  model_.restoreRecurrent(saved->history, boundary);
+  return {};
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,

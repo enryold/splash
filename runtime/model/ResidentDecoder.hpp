@@ -36,7 +36,7 @@ public:
   }
 
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  bool aneEnabled, uint64_t expertMemory = 0);
+                  bool aneEnabled, uint64_t expertMemory = 0, metal::AllocationAdmission admit = {});
   ~ResidentDecoder() override;
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
@@ -52,7 +52,8 @@ public:
                                              std::function<void()>) override;
   void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
   std::shared_ptr<StateReservation> reserveState(uint64_t, uint32_t, metal::AllocationFailure &) override { return {}; }
-  std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
+  bool snapshotsAtCommandEndOnly() const noexcept override { return bool(admit_); }
+  std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
@@ -78,6 +79,7 @@ private:
   uint32_t pages_ = 0;
   bool allocated_ = false;
   NemoChonkModel model_;
+  metal::AllocationAdmission admit_;
   std::optional<uint64_t> active_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };
