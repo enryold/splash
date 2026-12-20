@@ -969,17 +969,22 @@ void NemoChonkModel::copyRecurrent(const metal::MetalBuffer &saved, bool restore
   }
 }
 
-metal::MetalBuffer NemoChonkModel::saveRecurrent(const metal::AllocationAdmission &admit) {
+metal::MetalBuffer NemoChonkModel::allocateRecurrent(const metal::AllocationAdmission &admit) {
   metal::MetalBuffer saved;
-  if (!store_ || !admit || !admit(recurrentBytes_, [&] {
+  if (!admit || !admit(recurrentBytes_, [&] {
         saved = backend_.allocateBuffer(recurrentBytes_, metal::BufferStorage::Shared, "nemochonk/cached-gdp");
       })) return {};
-  copyRecurrent(saved, false);
   return saved;
 }
 
+void NemoChonkModel::saveRecurrent(const metal::MetalBuffer &saved) {
+  if (!saved || saved.sizeBytes() != recurrentBytes_)
+    throw std::logic_error("invalid Nano recurrent buffer");
+  copyRecurrent(saved, false);
+}
+
 void NemoChonkModel::restoreRecurrent(const metal::MetalBuffer &saved, uint32_t boundary) {
-  if (!store_ || !boundary || boundary >= options_.maxSeqLen || !saved || saved.sizeBytes() != recurrentBytes_)
+  if (!boundary || boundary >= options_.maxSeqLen || !saved || saved.sizeBytes() != recurrentBytes_)
     throw std::logic_error("invalid Nano recurrent checkpoint");
   copyRecurrent(saved, true);
   position_ = boundary;

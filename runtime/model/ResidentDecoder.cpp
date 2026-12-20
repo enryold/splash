@@ -14,12 +14,6 @@ namespace {
 
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
-struct NanoState final : CompositeState {
-  metal::MetalBuffer history;
-  uint32_t boundary = 0;
-  uint64_t bytes() const noexcept override { return history.allocatedBytes(); }
-};
-
 class Step final : public ModelBatchTicket {
 public:
   Step(uint64_t requestId, NemoChonkModel &model, ModelTelemetry &metrics)
@@ -60,6 +54,12 @@ public:
 };
 
 } // namespace
+
+struct ResidentDecoder::NanoState final : CompositeState {
+  metal::MetalBuffer history;
+  uint32_t boundary = 0;
+  uint64_t bytes() const noexcept override { return history.allocatedBytes(); }
+};
 
 struct ResidentDecoder::Sequence final {
   explicit Sequence(const ModelRequest &request)
@@ -209,9 +209,19 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  bool aneEnabled, uint64_t expertMemory, metal::AllocationAdmission admit)
     : pages_(NemoChonkModel::pageCount(context)),
       model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, expertMemory)),
-      admit_(expertMemory ? std::move(admit) : metal::AllocationAdmission{}) {}
+      admit_(std::move(admit)) {}
 
 ResidentDecoder::~ResidentDecoder() = default;
+
+void ResidentDecoder::reserveReplayStates() {
+  // A single lane can still hold its previous prefix while publishing the next.
+  for (auto &slot : replay_) {
+    auto history = model_.allocateRecurrent(admit_);
+    if (!history) break;
+    slot = std::make_shared<NanoState>();
+    slot->history = std::move(history);
+  }
+}
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
   return form == kv::PageForm::Full ? NemoChonkModel::pageBytes() : 0;
@@ -293,10 +303,21 @@ void ResidentDecoder::end(uint64_t id) {
 
 std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
   if (active_ != id) throw std::logic_error("unknown resident sequence");
-  auto history = model_.saveRecurrent(admit_);
-  if (!history) return {};
-  auto state = std::make_shared<NanoState>();
-  state->history = std::move(history);
+  // A cached or leased state must stay immutable until the engine drops its last reference.
+  std::shared_ptr<NanoState> state;
+  for (const auto &slot : replay_) {
+    if (slot.use_count() == 1) {
+      state = slot;
+      break;
+    }
+  }
+  if (!state) {
+    auto history = model_.allocateRecurrent(admit_);
+    if (!history) return {};
+    state = std::make_shared<NanoState>();
+    state->history = std::move(history);
+  }
+  model_.saveRecurrent(state->history);
   state->boundary = model_.length();
   return state;
 }

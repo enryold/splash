@@ -362,6 +362,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
                        metal::allocationFailureName(result.failure));
     }
+    if (!weights.storeBytes) target->reserveReplayStates();
   }
   governor.ledger().close(claim);
 

@@ -441,7 +441,7 @@ def replay(args, env):
         first = completion(url, messages, "cold")
         wait_for("post-tool-call", lambda s: s["ready"])
         second = completion(url, messages, "append")
-        if args.expert_gib and second["cached"] < first["prompt"] - 128:
+        if second["cached"] < first["prompt"] - 128:
             raise ValueError(
                 "tool follow-up replayed the prompt instead of restoring GDP state"
             )

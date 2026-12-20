@@ -4,6 +4,7 @@
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -38,6 +39,7 @@ public:
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   bool aneEnabled, uint64_t expertMemory = 0, metal::AllocationAdmission admit = {});
   ~ResidentDecoder() override;
+  void reserveReplayStates();
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t pass,
@@ -75,11 +77,13 @@ public:
 
 private:
   struct Sequence;
+  struct NanoState;
   ModelTelemetry telemetry_;
   uint32_t pages_ = 0;
   bool allocated_ = false;
   NemoChonkModel model_;
   metal::AllocationAdmission admit_;
+  std::array<std::shared_ptr<NanoState>, 2> replay_;
   std::optional<uint64_t> active_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

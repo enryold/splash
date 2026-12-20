@@ -149,7 +149,8 @@ public:
 
   // Reset all recurrent GDP states and page table to position 0.
   void reset();
-  [[nodiscard]] metal::MetalBuffer saveRecurrent(const metal::AllocationAdmission &admit);
+  [[nodiscard]] metal::MetalBuffer allocateRecurrent(const metal::AllocationAdmission &admit);
+  void saveRecurrent(const metal::MetalBuffer &saved);
   void restoreRecurrent(const metal::MetalBuffer &saved, uint32_t boundary);
 
   // Paged KV management for Splash's resident server path.
