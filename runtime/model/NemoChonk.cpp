@@ -5,6 +5,8 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/NemoChonk.h"
 #include "metal/abi/QuantFormat.h"
+#include "model/ExpertStore.hpp"
+#include "model/SsdReaders.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
@@ -209,7 +211,9 @@ public:
   WeightImages &storage() noexcept { return storage_; }
   const WeightImages &storage() const noexcept { return storage_; }
 
-  bool released() const noexcept override { return storage_.released(); }
+  bool released() const noexcept override {
+    return storage_.released() || (owner_.store_ && owner_.store_->released());
+  }
   bool writing() const noexcept override { return storage_.writing(); }
   void setCompletionNotifier(std::function<void()> notifier) override {
     storage_.setCompletionNotifier(std::move(notifier));
@@ -217,14 +221,16 @@ public:
 
   void release() override {
     owner_.releaseAne();
+    if (owner_.store_) owner_.store_->release();
     storage_.release();
   }
 
   bool restore(const metal::AllocationAdmission &admit) override {
-    if (!storage_.released()) return true;
-    const bool done = storage_.restore(admit);
-    if (done) owner_.restoreAne();
-    return done;
+    if (!released()) return true;
+    if (storage_.released() && !storage_.restore(admit)) return false;
+    if (owner_.store_ && !owner_.store_->restore(admit)) return false;
+    owner_.restoreAne();
+    return true;
   }
 
 private:
@@ -238,7 +244,8 @@ uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoWe
   const uint64_t kvBytes = pages * pageBytes();
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
   // The calibrated base includes two MXFP4 projections of identical size.
-  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - weights.up + weights.down + kvBytes + scoreBytes;
+  const uint64_t routed = weights.storeBytes ? weights.storeBytes : weights.up + weights.down;
+  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - 2 * weights.up + routed + kvBytes + scoreBytes;
 }
 
 uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept {
@@ -251,8 +258,9 @@ uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, Nemo
   return 4096;
 }
 
-NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled) noexcept {
+NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled, uint64_t expertMemory) noexcept {
   NemoChonkOptions opts;
+  opts.expertMemory = expertMemory;
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
   opts.maxChunkRows = defaultChunkRows;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
@@ -327,10 +335,16 @@ NemoChonkModel::~NemoChonkModel() {
   aneFfn_.reset();
   aneMixer_.reset();
   weightMemory_.reset();
+  store_.reset();
   openGguf_.reset();
 }
 
 WeightMemory &NemoChonkModel::weightMemory() noexcept { return *weightMemory_; }
+
+std::optional<ExpertStoreStats> NemoChonkModel::streamedExperts() const {
+  if (store_) return store_->stats();
+  return std::nullopt;
+}
 
 NemoAneStats NemoChonkModel::aneStats() const {
   NemoAneStats stats;
@@ -400,12 +414,15 @@ void NemoChonkModel::restoreAne() {
 }
 
 void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
-  openGguf_ = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{ggufPath},
+  openGguf_ = std::make_shared<OpenGguf>(std::vector<std::filesystem::path>{ggufPath},
                                           options_.planOnly ? SourceContents::Headers : SourceContents::Files);
   const GgufFile &file = openGguf_->file();
   const NemoWeights layout(file);
   config_ = layout.config;
   payload_ = layout.bytes;
+  StreamedBlocks streamed;
+  if (options_.expertMemory && options_.planOnly)
+    throw std::invalid_argument("streamed experts require a complete GGUF");
 
   // Global weights: token_embd (raw Q8_0 rows), output_norm, hc_head_read, output (repacked Q8_0).
   {
@@ -559,8 +576,19 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
       latUpS = lp.addRepack(file, luSrc);
       shUpS = lp.addRepack(file, suSrc);
       shDownS = lp.addRepack(file, sdSrc);
-      upExpsS = lp.addRepack(file, ueSrc);
-      downExpsS = lp.addRepack(file, deSrc);
+      if (options_.expertMemory) {
+        l.streamBlock = static_cast<uint32_t>(streamed.blocks.size());
+        auto &pair = streamed.blocks.emplace_back();
+        pair.ungated = true;
+        const auto projection = [&](const GgufTensor &t) {
+          return gguf::Repack{gguf_format_of(t.type), t.rows(), t.columns(), 0, 0, 0, {makeTensorRows(file, t)}};
+        };
+        pair.projections[1] = projection(ueT);
+        pair.projections[2] = projection(deT);
+      } else {
+        upExpsS = lp.addRepack(file, ueSrc);
+        downExpsS = lp.addRepack(file, deSrc);
+      }
     }
 
     l.image = lp.finalize(backend_, weightMemory_->storage(), file, "nemochonk/layer-" + std::to_string(i));
@@ -614,6 +642,7 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
       l.latentUp = projectionOf(backend_, l.image, latUpS);
       l.sharedUp = projectionOf(backend_, l.image, shUpS);
       l.sharedDown = projectionOf(backend_, l.image, shDownS);
+      if (options_.expertMemory) continue;
       l.routedUp = segmentOf(backend_, l.image, upExpsS);
       l.routedDown = segmentOf(backend_, l.image, downExpsS);
 
@@ -627,6 +656,28 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
     }
   }
 
+  if (options_.expertMemory) {
+    streamed.sources = openGguf_;
+    streamed.checks.emplace_back([source = openGguf_] { source->checkUnchanged(); });
+    const auto shape = latentExpertShape(config_.moeLatent, config_.moeExpertFfn,
+                                         config_.experts, config_.expertsPerToken);
+    const ExpertStoreOptions opts{.memoryBytes = options_.expertMemory, .floorBytes = options_.expertMemory,
+                                  .readers = std::make_shared<SsdReaders>(kSsdReaders),
+                                  .floorChunkBytes = useMmaMoe_ ? kExpertElasticChunkBytes : 0};
+    store_ = std::make_unique<ExpertStore>(backend_, std::move(streamed), shape, opts);
+    for (auto &l : layers_) {
+      if (!l.hasMoe) continue;
+      ops::BlockMoeWeights cached;
+      store_->bind(l.streamBlock, cached);
+      l.routedUp = cached.up.routed;
+      l.routedDown = cached.down.routed;
+      l.expertChunks = cached.chunks;
+      l.loadSlots = cached.loadSlotTable;
+    }
+    const auto stats = store_->stats();
+    logLine("Nano SSD experts: ", stats.slots, " slots for ", stats.experts,
+            " experts, arena=", stats.arenaBytes, " staging=", stats.stagingBytes);
+  }
   gdpStates_.resize(nextGdp);
   dsaStates_.resize(nextDsa);
 }
@@ -656,28 +707,21 @@ void NemoChonkModel::allocateStateAndScratch() {
                                         "nemochonk/gdp-ssm-state-" + std::to_string(i));
   }
   recurrentBytes_ = stateBytes_;
-  const auto allocKv = [&](uint64_t bytes, std::string label) {
-    if (options_.planOnly) return allocState(bytes, label);
-    // Release KV buffers alongside weights when idle; every visible row is
-    // overwritten by the next request before it is read.
-    metal::MetalBuffer b = weightMemory_->storage().loadBuffer(
-        std::move(label), bytes, [](std::span<uint8_t>, const metal::MetalBuffer &) {});
-    stateBytes_ += b.allocatedBytes();
-    return b;
-  };
+  // The scheduler can deduplicate a recomputed page against an older prefix
+  // even after idle release. Keep KV and index pages for the lifetime of the pool.
   for (size_t i = 0; i < dsaStates_.size(); ++i) {
     const uint64_t kvBlocks = config_.headDim / 128u;
-    dsaStates_[i].kCache = allocKv(uint64_t{totalPositions_} * config_.headDim,
+    dsaStates_[i].kCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-k-cache-" + std::to_string(i));
-    dsaStates_[i].kScales = allocKv(uint64_t{totalPositions_} * kvBlocks,
+    dsaStates_[i].kScales = allocState(uint64_t{totalPositions_} * kvBlocks,
                                     "nemochonk/dsa-k-scales-" + std::to_string(i));
-    dsaStates_[i].vCache = allocKv(uint64_t{totalPositions_} * config_.headDim,
+    dsaStates_[i].vCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-v-cache-" + std::to_string(i));
-    dsaStates_[i].vScales = allocKv(uint64_t{totalPositions_} * kvBlocks,
+    dsaStates_[i].vScales = allocState(uint64_t{totalPositions_} * kvBlocks,
                                     "nemochonk/dsa-v-scales-" + std::to_string(i));
-    dsaStates_[i].ikCache = allocKv(uint64_t{totalPositions_} * config_.idxDim,
+    dsaStates_[i].ikCache = allocState(uint64_t{totalPositions_} * config_.idxDim,
                                     "nemochonk/dsa-ik-cache-" + std::to_string(i));
-    dsaStates_[i].ikScales = allocKv(uint64_t{totalPositions_},
+    dsaStates_[i].ikScales = allocState(uint64_t{totalPositions_},
                                      "nemochonk/dsa-ik-scales-" + std::to_string(i));
   }
 
@@ -886,10 +930,12 @@ void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeigh
       MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
 
   addLinear(graph, shortcutOut_, l.latentDown, moeLatent_, rows);
-  ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, l.expertChunks,
+  if (store_) store_->addLatentLoad(graph, moeScratch_, rows, l.streamBlock);
+  ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, store_ ? l.loadSlots : slotTable_,
+                                  expertScales_, l.expertChunks,
                                   l.ffnRoutedNorm, moeNormed_, rows, tileRows, maxTiles, config_.moeLatent,
                                   config_.moeExpertFfn, config_.experts, config_.expertsPerToken, l.routedUp.formatId,
-                                  l.routedDown.formatId, config_.rmsEps, useMmaMoe_);
+                                  l.routedDown.formatId, config_.rmsEps, useMmaMoe_, bool(store_));
   addLinear(graph, moeNormed_, l.latentUp, routedOut_, rows);
 }
 

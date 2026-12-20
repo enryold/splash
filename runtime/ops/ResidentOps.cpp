@@ -146,13 +146,13 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
                       const ExpertChunks &chunks, const metal::MetalBuffer &routedNorm,
                       const metal::MetalBuffer &normedOut, uint32_t rows, uint32_t tileRows, uint32_t maxTiles,
                       uint32_t latentDim, uint32_t expertFfn, uint32_t experts, uint32_t expertsPerToken,
-                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe) {
+                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe, bool streamed) {
   const uint32_t upCols = expertFfn / GGUF_TILE_COLUMNS;
   const uint32_t dnCols = latentDim / GGUF_TILE_COLUMNS;
 
   const bool balanced = useMmaMoe && upFmt == GGUF_FMT_MXFP4 && dnFmt == GGUF_FMT_Q2K;
-  const MoeGgufExpertParams up{latentDim, expertFfn, experts, upFmt, upFmt, experts, experts, MOE_TILES_ALL};
-  const MoeGgufExpertParams down{expertFfn, latentDim, experts, dnFmt, dnFmt, experts, experts, MOE_TILES_ALL};
+  const MoeGgufExpertParams up{latentDim, expertFfn, experts, upFmt, upFmt, chunks.floorSlots(), chunks.chunkSlots(), MOE_TILES_ALL};
+  const MoeGgufExpertParams down{expertFfn, latentDim, experts, dnFmt, dnFmt, chunks.floorSlots(), chunks.chunkSlots(), MOE_TILES_ALL};
   if (balanced && rows == 1) {
     // Each selected expert has exactly one tile. Match the two and eight K partitions of nemo_decode_expert.
     graph.add("nemo_decode_up", {latent, scratch.tileDescriptors, slotTable, expertScales, scratch.expertIntermediate},
@@ -172,7 +172,8 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
     const std::array<uint32_t, 2> dnFmts{dnFmt, dnFmt};
 
     // With 10 of 512 experts per token, short prefills still have many one- and two-row tiles.
-    const bool sparse = balanced && rows <= 256;
+    // The staged m8 kernel has lower end-to-end TTFT for short streamed prompts on M1 Max.
+    const bool sparse = balanced && rows <= 256 && (!streamed || tileRows == 32);
     graph.add(prefix + (sparse && tileRows == 32 ? "_up_balanced" : "_up_relu2_s0"),
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, slotTable, slotTable, slotTable,
                scratch.expertIntermediate, slotTable, expertScales},

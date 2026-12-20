@@ -4,6 +4,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/NemoChonk.h"
+#include "model/ExpertStoreStats.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightMemory.hpp"
 #include "ops/AneNemoFfn.hpp"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -24,9 +26,11 @@
 namespace splash::model {
 
 class OpenGguf;
+class ExpertStore;
 
 struct NemoWeightBytes final {
   uint64_t shared = 0, up = 0, down = 0;
+  uint64_t storeBytes = 0;
   uint64_t total() const noexcept { return shared + up + down; }
 };
 
@@ -57,6 +61,7 @@ struct NemoChonkConfig final {
 };
 
 struct NemoChonkOptions final {
+  uint64_t expertMemory = 0;
   bool planOnly = false; // Benchmark headers with real state and scratch, without weight storage.
   uint32_t maxSeqLen = 8192;
   uint32_t maxChunkRows = 512;
@@ -113,7 +118,9 @@ public:
   }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled, NemoWeightBytes weights) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept;
-  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
+  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled,
+                                                         uint64_t expertMemory = 0) noexcept;
+  [[nodiscard]] std::optional<ExpertStoreStats> streamedExperts() const;
   [[nodiscard]] static std::filesystem::path findGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static NemoWeightBytes inspect(const std::filesystem::path &targetDir);
@@ -197,6 +204,8 @@ private:
     ops::Projection latentDown, latentUp, sharedUp, sharedDown;
     ops::QuantizedSegment routedUp, routedDown;
     ops::ExpertChunks expertChunks;
+    metal::MetalBuffer loadSlots;
+    uint32_t streamBlock = 0;
   };
 
   struct GdpState final {
@@ -228,7 +237,8 @@ private:
   class ManagedWeights;
 
   metal::MetalBackend &backend_;
-  std::unique_ptr<OpenGguf> openGguf_;
+  std::shared_ptr<OpenGguf> openGguf_;
+  std::unique_ptr<ExpertStore> store_;
   std::unique_ptr<ManagedWeights> weightMemory_;
   NemoChonkConfig config_{};
   NemoChonkOptions options_{};

@@ -4,7 +4,7 @@
 //   nemochonk-benchmark METALLIB GGUF_PATH
 //     [--parity REF_JSON]
 //     [--bench PROMPTS_JSON] [--repeats N] [--n-predict N] [--out OUT_JSON]
-//     [--profile] [--plan] [--chunk N] [--max-seq N] [--int8]
+//     [--profile] [--plan] [--expert-gib N] [--chunk N] [--max-seq N] [--int8]
 
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
@@ -350,7 +350,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::fprintf(stderr, "usage: %s METALLIB GGUF_PATH [--parity REF] [--bench PROMPTS] "
-                             "[--repeats N] [--n-predict N] [--out JSON] [--profile] [--plan] [--chunk N] [--int8]\n",
+                             "[--repeats N] [--n-predict N] [--out JSON] [--profile] [--plan] [--expert-gib N] [--chunk N] [--int8]\n",
                      argv[0]);
         return 2;
       }
@@ -371,7 +371,13 @@ int main(int argc, char **argv) {
         else if (arg == "--n-predict" && i + 1 < argc) nPredict = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--chunk" && i + 1 < argc) opts.maxChunkRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--max-seq" && i + 1 < argc) opts.maxSeqLen = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (arg == "--plan") opts.planOnly = true;
+        else if (arg == "--expert-gib" && i + 1 < argc) {
+          const std::string value = argv[++i];
+          size_t parsed = 0;
+          const auto gib = std::stoul(value, &parsed);
+          if (!gib || gib > 36 || parsed != value.size()) throw std::invalid_argument("expected 1..36 for --expert-gib");
+          opts.expertMemory = uint64_t{gib} << 30;
+        } else if (arg == "--plan") opts.planOnly = true;
         else if (arg == "--int8") opts.int8Activations = ops::Int8Activations::On;
         else if (arg == "--no-ane-mixer") opts.aneMixer = false;
         else if (arg == "--ane-mixer") opts.aneMixer = true;

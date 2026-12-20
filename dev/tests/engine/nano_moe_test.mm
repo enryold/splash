@@ -1,6 +1,8 @@
 // Production Nano routing, experts, reduction and idle restore on miniature planes.
 #include "MoeFixture.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "model/ExpertStore.hpp"
+#include "model/SsdReaders.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/NemoWeights.hpp"
 #include "ops/ResidentOps.hpp"
@@ -61,7 +63,8 @@ void checkTransforms(metal::MetalBackend &gpu, const std::filesystem::path &dire
 }
 
 template <uint32_t K, uint32_t H, uint32_t Slots>
-void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, Fmt down) {
+void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, Fmt down, bool stream = false) {
+  gguf::StreamedExperts pair;
   std::vector<std::unique_ptr<WeightSource>> sources;
   WeightImages images(gpu, {});
   const auto projection = [&](Fmt format, uint32_t input, uint32_t output) {
@@ -88,6 +91,7 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
     gguf::Image plan;
     plan.bytes = sizes.plane0 + sizes.meta;
     plan.repacks.push_back({uint32_t(format), count, input, 0, 0, sizes.plane0, {rows}});
+    pair.projections[sources.size()] = plan.repacks.front();
     auto image = images.loadBuffer(f.name, plan.bytes, [&gpu, plan](auto, const auto &buffer) {
       writeGgufImage(gpu, buffer, plan);
     });
@@ -117,6 +121,23 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
   indices[E - 1] = Slots - 1;
   if constexpr (Slots == Top) indices[Top - 1] = indices[0];
   static_cast<float *>(bias.contents())[511] = 2;
+  std::unique_ptr<ExpertStore> store;
+  ops::BlockMoeWeights cached;
+  if (stream) {
+    pair.ungated = true;
+    StreamedBlocks blocks;
+    blocks.blocks = {pair, pair};
+    const auto shape = latentExpertShape(K, H, E, Top);
+    const auto minimum = ExpertStore::minimumBytes(blocks, shape);
+    require(minimum - ExpertStore::fixedBytes(blocks, shape) ==
+            u.plane0.sizeBytes() + u.meta.sizeBytes() + d.plane0.sizeBytes() + d.meta.sizeBytes(),
+            "unexpected gate allocation");
+    store = std::make_unique<ExpertStore>(gpu, std::move(blocks), shape,
+        ExpertStoreOptions{.memoryBytes = minimum, .floorBytes = minimum, .readers = std::make_shared<SsdReaders>(4)});
+    store->bind(0, cached);
+    chunks = cached.chunks;
+  }
+  unsigned misses = Top;
   for (uint32_t rows : {1u, 2u, 3u, 33u, 127u, 257u, 1u}) {
     const uint32_t routes = rows * Top, tile = rows > 32 ? 32 : 8;
     ops::MoeScratch s;
@@ -147,9 +168,17 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
     metal::CommandGraph graph;
     ops::resident::addBiasedRouteAndGroup(graph, s, bias, slots, {{rows, K, E, Top}, 3.16f},
                                          {rows, Top, tile, E, H / 64, K / 64, 0, 0, 0});
-    ops::resident::addLatentExperts(graph, latent, s, slots, scales, chunks, norm, result, rows, tile, routes,
-                                    K, H, E, Top, u.formatId, d.formatId, Eps, true);
-    static_cast<void>(gpu.submitCommandAsync(graph.dispatches()).wait());
+    if (store) store->addLatentLoad(graph, s, rows, 0);
+    ops::resident::addLatentExperts(graph, latent, s, store ? cached.loadSlotTable : slots, scales, chunks,
+                                    norm, result, rows, tile, routes,
+                                    K, H, E, Top, u.formatId, d.formatId, Eps, true, stream);
+    static_cast<void>(gpu.submitCommandAsync(graph.command()).wait());
+    if (store) {
+      const auto stats = store->stats();
+      require(stats.resident == Top && stats.uses[0].read + stats.uses[1].read == misses,
+              "wrong number of expert misses");
+      require(!stats.uses[0].readAhead, "speculative reads for a block with no route history");
+    }
 
     std::vector<float> ref(K), hidden(H);
     float denom = 0;
@@ -188,6 +217,11 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
     require(maxAbs <= 0.032 && std::sqrt(squared / (rows * K)) < 0.005, "bf16 MoE mismatch");
     if (rows == 127) {
       const auto before = gpu.memoryStats().allocatedBytes;
+      if (store) {
+        misses += Top;
+        store->release();
+        require(store->released() && store->restore(metal::admittedWithin), "streamed restore");
+      }
       images.release();
       const auto after = gpu.memoryStats().allocatedBytes;
       require(after < before && !u.meta.contents() && !d.meta.contents(), "release");
@@ -208,6 +242,7 @@ int main(int argc, char **argv) {
       metal::MetalBackend gpu(argv[1]);
       checkTransforms(gpu, argv[2]);
       for (auto down : {Q2K, MXFP4}) exercise<256, 256, E>(gpu, argv[2], down);
+      for (auto down : {Q2K, MXFP4}) exercise<256, 256, E>(gpu, argv[2], down, true);
       for (auto down : {Q2K, MXFP4}) exercise<768, 4096, Top>(gpu, argv[2], down);
     } catch (const std::exception &e) {
       std::cerr << e.what() << std::endl;

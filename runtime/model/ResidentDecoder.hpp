@@ -36,7 +36,7 @@ public:
   }
 
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  bool aneEnabled);
+                  bool aneEnabled, uint64_t expertMemory = 0);
   ~ResidentDecoder() override;
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
@@ -60,6 +60,7 @@ public:
                                            std::function<void()> completion) override;
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
+  [[nodiscard]] std::optional<ExpertStoreStats> streamedExperts() const { return model_.streamedExperts(); }
   [[nodiscard]] NemoAneStats aneStats() const { return model_.aneStats(); }
   [[nodiscard]] WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
 

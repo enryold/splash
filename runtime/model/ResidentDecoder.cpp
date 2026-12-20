@@ -201,9 +201,9 @@ struct ResidentDecoder::Sequence final {
 };
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 bool aneEnabled)
+                                 bool aneEnabled, uint64_t expertMemory)
     : pages_(NemoChonkModel::pageCount(context)),
-      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled)) {}
+      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, expertMemory)) {}
 
 ResidentDecoder::~ResidentDecoder() = default;
 
