@@ -2844,9 +2844,10 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         if (impl_->capabilities.isApple7Or8()) {
             impl_->asyncState->tracksSubmission = true;
             busy = [state = impl_->asyncState] {
+                if (state->residentLoads.load(std::memory_order_relaxed))
+                    return Residency::Busy{.inFlight = true, .renew = true, .completed = {}};
                 // In flight first: a command seen done has its completion stored.
                 Residency::Busy now;
-                if (state->residentLoads.load(std::memory_order_relaxed)) return now;
                 const auto submission = state->submission.load(std::memory_order_acquire);
                 const bool tailBusy = state->tailsInFlight.load(std::memory_order_acquire) > 0;
                 now.inFlight = submission != BackendAsyncState::Submission::Idle || tailBusy;
