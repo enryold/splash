@@ -115,8 +115,9 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
   auto *indices = static_cast<uint32_t *>(slots.contents());
   std::iota(indices, indices + Slots, 0u);
   indices[E - 1] = Slots - 1;
+  if constexpr (Slots == Top) indices[Top - 1] = indices[0];
   static_cast<float *>(bias.contents())[511] = 2;
-  for (uint32_t rows : {1u, 3u, 33u, 127u, 1u}) {
+  for (uint32_t rows : {1u, 2u, 3u, 33u, 127u, 257u, 1u}) {
     const uint32_t routes = rows * Top, tile = rows > 32 ? 32 : 8;
     ops::MoeScratch s;
     s.selectedExperts = alloc(routes * 4);
@@ -136,6 +137,13 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
     for (uint32_t i = 0; i < rows * K; ++i) x[i] = input[i % K];
     for (uint32_t i = 0; i < rows * E; ++i)
       static_cast<float *>(s.groupedInput.contents())[i] = i % E < 9 ? 1 - float(i % E) / 10 : 0;
+    // Slot 0 has a second logical id in the ten-slot fixture. Give it a two-row
+    // tile in the same 32-row pass as the dense tiles, preserving the CPU result.
+    const bool split = Slots == Top && rows == 33;
+    if (split) {
+      auto *logits = static_cast<float *>(s.groupedInput.contents());
+      for (uint32_t r = 0; r < 2; ++r) std::swap(logits[r * E], logits[r * E + Top - 1]);
+    }
     metal::CommandGraph graph;
     ops::resident::addBiasedRouteAndGroup(graph, s, bias, slots, {{rows, K, E, Top}, 3.16f},
                                          {rows, Top, tile, E, H / 64, K / 64, 0, 0, 0});
@@ -151,7 +159,8 @@ void exercise(metal::MetalBackend &gpu, const std::filesystem::path &directory, 
       const auto expert = j ? j - 1 : E - 1;
       const float weight = prob(j) / denom * 3.16f;
       for (uint32_t i = j; i < routes; i += Top) {
-        require(static_cast<uint32_t *>(s.selectedExperts.contents())[i] == expert, "wrong expert");
+        const uint32_t expected = split && expert == 0 && i < 2 * Top ? Top - 1 : expert;
+        require(static_cast<uint32_t *>(s.selectedExperts.contents())[i] == expected, "wrong expert");
         require(std::abs(static_cast<float *>(s.routingWeights.contents())[i] - weight) < 1e-6f, "router weight");
       }
       for (uint32_t i = 0; i < H; ++i) {
