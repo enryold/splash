@@ -25,6 +25,11 @@ namespace splash::model {
 
 class OpenGguf;
 
+struct NemoWeightBytes final {
+  uint64_t shared = 0, up = 0, down = 0;
+  uint64_t total() const noexcept { return shared + up + down; }
+};
+
 struct NemoChonkConfig final {
   uint32_t blocks = 0;
   uint32_t hidden = 0;
@@ -52,6 +57,7 @@ struct NemoChonkConfig final {
 };
 
 struct NemoChonkOptions final {
+  bool planOnly = false; // Benchmark headers with real state and scratch, without weight storage.
   uint32_t maxSeqLen = 8192;
   uint32_t maxChunkRows = 512;
   ops::Int8Activations int8Activations = ops::Int8Activations::Off;
@@ -105,12 +111,12 @@ public:
     // 8 DSA layers * kv::kPageTokens (32) * (2*(256+2) K/V + (128+1) IK) block-scaled FP8 E4M3 + UE8M0 scales.
     return 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled, NemoWeightBytes weights) noexcept;
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept;
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
   [[nodiscard]] static std::filesystem::path findGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
-  static void inspect(const std::filesystem::path &targetDir);
+  static NemoWeightBytes inspect(const std::filesystem::path &targetDir);
 
   NemoChonkModel(metal::MetalBackend &backend, const std::filesystem::path &ggufPath,
                  NemoChonkOptions options = {});
@@ -294,6 +300,8 @@ private:
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 
   uint32_t position_ = 0;
+  NemoWeightBytes payload_;
+  uint64_t recurrentBytes_ = 0;
   uint64_t weightBytes_ = 0;
   uint64_t stateBytes_ = 0;
   uint64_t scratchBytes_ = 0;

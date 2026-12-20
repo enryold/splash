@@ -4,7 +4,7 @@
 //   nemochonk-benchmark METALLIB GGUF_PATH
 //     [--parity REF_JSON]
 //     [--bench PROMPTS_JSON] [--repeats N] [--n-predict N] [--out OUT_JSON]
-//     [--profile] [--chunk N] [--max-seq N] [--int8]
+//     [--profile] [--plan] [--chunk N] [--max-seq N] [--int8]
 
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
@@ -84,14 +84,13 @@ std::vector<std::pair<uint32_t, double>> topKLogProbs(std::span<const float> log
 
 bool runParity(NemoChonkModel &model, const std::string &refPath) {
   NSDictionary *refs = loadJsonFile(refPath);
-  const std::vector<std::string> order{"short", "p512", "p2500", "p6000"};
+  if (![refs isKindOfClass:[NSDictionary class]] || !refs.count) throw std::runtime_error("empty parity reference");
   bool allOk = true;
 
   std::printf("\n=== PARITY CHECK vs %s ===\n", refPath.c_str());
-  for (const std::string &name : order) {
-    NSString *key = [NSString stringWithUTF8String:name.c_str()];
+  for (NSString *key in [refs.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    const std::string name = [key UTF8String];
     NSDictionary *entry = refs[key];
-    if (!entry) continue;
 
     const std::vector<uint32_t> prompt = readTokenArray(entry[@"prompt_tokens"]);
     const std::vector<uint32_t> refSeq = readTokenArray(entry[@"all_steps_top1"]);
@@ -99,6 +98,10 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
     const uint32_t refTop1 = [firstStep[@"id"] unsignedIntValue];
     const double refLogprob = [firstStep[@"logprob"] doubleValue];
 
+    if (prompt.empty() || refSeq.empty() || !firstStep[@"logprob"] || refTop1 >= model.vocabulary ||
+        refTop1 != refSeq.front() || [firstStep[@"top_logprobs"] count] < 5 ||
+        std::ranges::any_of(prompt, [](auto id) { return id >= NemoChonkModel::vocabulary; }))
+      throw std::runtime_error("invalid reference for " + name);
     model.reset();
     const NemoChonkStepStats pf = model.prefill(prompt);
     const auto logits = model.logits();
@@ -107,12 +110,15 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
     const double gotRefLp = logSoftmaxOf(logits, refTop1);
     const double lpDiff = std::abs(gotRefLp - refLogprob);
 
-    // Check top-5 logprob deltas against llama.cpp.
+    // Force the reference prefix even if a previous greedy step diverged.
     double maxTop5Diff = 0.0;
     NSArray *refTop5 = firstStep[@"top_logprobs"];
-    for (NSDictionary *item in refTop5) {
+    for (NSUInteger i = 0; i < 5; ++i) {
+      NSDictionary *item = refTop5[i];
       const uint32_t tid = [item[@"id"] unsignedIntValue];
       const double rlp = [item[@"logprob"] doubleValue];
+      if (!item[@"logprob"] || !item[@"id"] || tid >= logits.size() || !std::isfinite(rlp))
+        throw std::runtime_error("invalid top-5 for " + name);
       maxTop5Diff = std::max(maxTop5Diff, std::abs(logSoftmaxOf(logits, tid) - rlp));
     }
 
@@ -132,7 +138,7 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
       if (gotSeq[s] == refSeq[s]) ++matchCount;
     }
 
-    const bool pass = (gotTop1 == refTop1) && (lpDiff < 0.05) && (matchCount >= std::min<size_t>(refSeq.size(), 8));
+    const bool pass = (gotTop1 == refTop1) && (lpDiff < 0.05) && (maxTop5Diff < 0.1) && (matchCount == refSeq.size());
     allOk &= pass;
     std::printf("[%s] %-6s (prompt=%4zu): top1=%u (ref=%u) lp_diff=%.5f max_top5_lp_diff=%.5f "
                 "greedy=%zu/%zu (prefill %.1f tok/s)\n",
@@ -344,7 +350,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::fprintf(stderr, "usage: %s METALLIB GGUF_PATH [--parity REF] [--bench PROMPTS] "
-                             "[--repeats N] [--n-predict N] [--out JSON] [--profile] [--chunk N] [--int8]\n",
+                             "[--repeats N] [--n-predict N] [--out JSON] [--profile] [--plan] [--chunk N] [--int8]\n",
                      argv[0]);
         return 2;
       }
@@ -365,6 +371,7 @@ int main(int argc, char **argv) {
         else if (arg == "--n-predict" && i + 1 < argc) nPredict = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--chunk" && i + 1 < argc) opts.maxChunkRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--max-seq" && i + 1 < argc) opts.maxSeqLen = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == "--plan") opts.planOnly = true;
         else if (arg == "--int8") opts.int8Activations = ops::Int8Activations::On;
         else if (arg == "--no-ane-mixer") opts.aneMixer = false;
         else if (arg == "--ane-mixer") opts.aneMixer = true;
@@ -397,6 +404,13 @@ int main(int argc, char **argv) {
 
       const auto tLoad = Clock::now();
       NemoChonkModel model(backend, ggufPath, opts);
+      if (opts.planOnly) {
+        const auto weights = NemoChonkModel::inspect(ggufPath);
+        std::printf("Header plan only, context %u, admission GPU %llu, GPU+ANE %llu bytes\n", opts.maxSeqLen,
+                    NemoChonkModel::requiredBytes(opts.maxSeqLen, false, weights),
+                    NemoChonkModel::requiredBytes(opts.maxSeqLen, true, weights));
+        return 0;
+      }
       const double loadS = std::chrono::duration<double>(Clock::now() - tLoad).count();
       const auto mem = backend.memoryStats();
       std::printf("Loaded NemoChonk in %.2fs | weights=%.2f GiB state=%.1f MiB scratch=%.1f MiB "

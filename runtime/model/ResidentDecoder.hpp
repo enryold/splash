@@ -21,11 +21,14 @@ public:
   static constexpr uint32_t maximumContext = NemoChonkModel::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonkModel::vocabulary;
 
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept {
-    return NemoChonkModel::requiredBytes(context, aneEnabled);
+  static NemoWeightBytes inspect(const std::filesystem::path &directory) {
+    return NemoChonkModel::inspect(directory);
   }
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept {
-    return NemoChonkModel::autoContext(budgetBytes, aneEnabled);
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled, NemoWeightBytes weights) noexcept {
+    return NemoChonkModel::requiredBytes(context, aneEnabled, weights);
+  }
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept {
+    return NemoChonkModel::autoContext(budgetBytes, aneEnabled, weights);
   }
   [[nodiscard]] static bool aneRequested(bool neuralEngine) noexcept {
     const NemoChonkOptions opts = NemoChonkModel::optionsForServing(1, neuralEngine);
