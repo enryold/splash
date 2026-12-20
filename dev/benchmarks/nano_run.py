@@ -175,13 +175,11 @@ def guarded(command, env, gib, *, url=None, **kwargs):
 
 def references(dump):
     steps = dump["steps"]
-    if dump["prompt_tokens"] != len(IDS) or not steps:
+    if dump["prompt_tokens"] != len(IDS) or len(steps) != 8:
         raise ValueError("DS4 prompt or generation mismatch")
     chosen = [s["selected"]["id"] for s in steps]
     refs = {}
     for i in (0, 1, 3, 7):
-        if i >= len(steps):
-            break
         top = [
             dict(id=t["token"]["id"], logprob=t["logprob"])
             for t in steps[i]["top_logprobs"]
@@ -190,6 +188,7 @@ def references(dump):
             raise ValueError("expected greedy top five")
         refs[f"step-{i}"] = dict(
             prompt_tokens=IDS + chosen[:i],
+            prefill_tokens=len(IDS),
             all_steps_top1=chosen[i:],
             first_step=dict(**top[0], top_logprobs=top),
         )

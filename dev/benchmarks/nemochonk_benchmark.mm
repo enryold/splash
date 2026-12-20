@@ -103,7 +103,11 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
         std::ranges::any_of(prompt, [](auto id) { return id >= NemoChonkModel::vocabulary; }))
       throw std::runtime_error("invalid reference for " + name);
     model.reset();
-    const NemoChonkStepStats pf = model.prefill(prompt);
+    // Match the reference prefill and teacher-force the subsequent decode steps.
+    const size_t initial = entry[@"prefill_tokens"] ? [entry[@"prefill_tokens"] unsignedIntegerValue] : prompt.size();
+    if (!initial || initial > prompt.size()) throw std::runtime_error("invalid prefill length for " + name);
+    const NemoChonkStepStats pf = model.prefill(std::span(prompt).first(initial));
+    for (size_t i = initial; i < prompt.size(); ++i) (void)model.decode(prompt[i]);
     const auto logits = model.logits();
     const auto top5 = topKLogProbs(logits, 5);
     const uint32_t gotTop1 = top5[0].first;
@@ -112,6 +116,8 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
 
     // Force the reference prefix even if a previous greedy step diverged.
     double maxTop5Diff = 0.0;
+    uint32_t worst = 0;
+    size_t shared = 0;
     NSArray *refTop5 = firstStep[@"top_logprobs"];
     for (NSUInteger i = 0; i < 5; ++i) {
       NSDictionary *item = refTop5[i];
@@ -119,7 +125,10 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
       const double rlp = [item[@"logprob"] doubleValue];
       if (!item[@"logprob"] || !item[@"id"] || tid >= logits.size() || !std::isfinite(rlp))
         throw std::runtime_error("invalid top-5 for " + name);
-      maxTop5Diff = std::max(maxTop5Diff, std::abs(logSoftmaxOf(logits, tid) - rlp));
+      if (std::ranges::any_of(top5, [tid](const auto &t) { return t.first == tid; })) ++shared;
+      const double diff = std::abs(logSoftmaxOf(logits, tid) - rlp);
+      if (diff > maxTop5Diff) worst = tid;
+      maxTop5Diff = std::max(maxTop5Diff, diff);
     }
 
     // Run greedy rollout for refSeq.size() tokens.
@@ -141,9 +150,9 @@ bool runParity(NemoChonkModel &model, const std::string &refPath) {
     const bool pass = (gotTop1 == refTop1) && (lpDiff < 0.05) && (maxTop5Diff < 0.1) && (matchCount == refSeq.size());
     allOk &= pass;
     std::printf("[%s] %-6s (prompt=%4zu): top1=%u (ref=%u) lp_diff=%.5f max_top5_lp_diff=%.5f "
-                "greedy=%zu/%zu (prefill %.1f tok/s)\n",
+                "greedy=%zu/%zu shared=%zu/5 worst_id=%u (prefill %.1f tok/s)\n",
                 pass ? "PASS" : "FAIL", name.c_str(), prompt.size(), gotTop1, refTop1, lpDiff, maxTop5Diff,
-                matchCount, refSeq.size(), double(prompt.size()) / pf.wallSeconds);
+                matchCount, refSeq.size(), shared, worst, double(initial) / pf.wallSeconds);
     if (matchCount != refSeq.size()) {
       std::printf("       ref_seq:");
       for (uint32_t t : refSeq) std::printf(" %u", t);
@@ -359,7 +368,7 @@ int main(int argc, char **argv) {
       std::string parityPath, benchPath, outPath;
       uint32_t repeats = 3;
       uint32_t nPredict = 128;
-      bool doProfile = false;
+      bool doProfile = false, explicitChunk = false;
       NemoChonkOptions opts{};
 
       for (int i = 3; i < argc; ++i) {
@@ -369,8 +378,11 @@ int main(int argc, char **argv) {
         else if (arg == "--out" && i + 1 < argc) outPath = argv[++i];
         else if (arg == "--repeats" && i + 1 < argc) repeats = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--n-predict" && i + 1 < argc) nPredict = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (arg == "--chunk" && i + 1 < argc) opts.maxChunkRows = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (arg == "--max-seq" && i + 1 < argc) opts.maxSeqLen = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == "--chunk" && i + 1 < argc) {
+          opts.maxChunkRows = static_cast<uint32_t>(std::stoul(argv[++i]));
+          if (!opts.maxChunkRows) throw std::invalid_argument("expected nonzero --chunk");
+          explicitChunk = true;
+        } else if (arg == "--max-seq" && i + 1 < argc) opts.maxSeqLen = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--expert-gib" && i + 1 < argc) {
           const std::string value = argv[++i];
           size_t parsed = 0;
@@ -403,6 +415,9 @@ int main(int argc, char **argv) {
         }
       }
 
+      if (!explicitChunk)
+        opts.maxChunkRows = NemoChonkModel::optionsForServing(opts.maxSeqLen, opts.aneMixer || opts.aneFfn,
+                                                            opts.expertMemory).maxChunkRows;
       metal::MetalBackend backend(metallibPath);
       const auto &caps = backend.capabilities();
       std::printf("Device: %s (Apple%u, %u cores)\n", caps.deviceName.c_str(),

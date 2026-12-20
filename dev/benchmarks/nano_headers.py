@@ -121,9 +121,16 @@ def guard_and_parity_fixture():
         )
         for i in range(8)
     ]
+    try:
+        nano_run.references(dict(prompt_tokens=len(nano_run.IDS), steps=steps[:-1]))
+    except ValueError as error:
+        assert "generation mismatch" in str(error)
+    else:
+        raise AssertionError("accepted incomplete DS4 generation")
     refs = nano_run.references(dict(prompt_tokens=len(nano_run.IDS), steps=steps))
     for i in (0, 1, 3, 7):
         ref = refs[f"step-{i}"]
+        assert ref["prefill_tokens"] == len(nano_run.IDS)
         assert ref["prompt_tokens"] == nano_run.IDS + list(range(i))
         assert ref["all_steps_top1"] == list(range(i, 8))
         assert ref["first_step"]["id"] == i
